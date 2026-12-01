@@ -31,10 +31,11 @@ class GuardJobService : JobService() {
             }
             GuardScheduler.JOB_SWEEP -> sweepRunning = true
         }
+        val source = if (params.jobId == GuardScheduler.JOB_CONTENT) "系统级监听任务" else "系统级定时巡检"
         val task = scope.launch {
             try {
                 if (GuardScheduler.isGuardEnabled(this@GuardJobService)) {
-                    val fixes = Guardian.checkAll(this@GuardJobService)
+                    val fixes = Guardian.checkAll(this@GuardJobService, source)
                     if (fixes > 0) Log.i(TAG, "fixed $fixes rolled-back setting(s)")
                 }
             } catch (ce: CancellationException) {

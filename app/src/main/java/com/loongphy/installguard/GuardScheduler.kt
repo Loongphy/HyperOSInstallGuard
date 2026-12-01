@@ -29,11 +29,14 @@ object GuardScheduler {
         context.getSharedPreferences(GuardService.PREFS, Context.MODE_PRIVATE)
             .getBoolean(GuardService.PREF_ENABLED, false)
 
-    /** 确保两类系统任务存在；已存在时不重复替换，避免重置周期任务窗口。 */
+    /** 确保两类系统任务存在；内容监听 URI 列表变化时重建，周期巡检已存在时不重复替换。 */
     fun ensureScheduled(context: Context) {
         if (!isGuardEnabled(context)) return
         val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
-        if (scheduler.getPendingJob(JOB_CONTENT) == null && !GuardJobService.contentRunning) {
+        val expectedUris = Guardian.activeWatched(context).map { Guardian.uriFor(it) }.toSet()
+        val pendingContent = scheduler.getPendingJob(JOB_CONTENT)
+        val urisMatch = pendingContent?.triggerContentUris?.map { it.uri }?.toSet() == expectedUris
+        if ((pendingContent == null || !urisMatch) && !GuardJobService.contentRunning) {
             scheduleContentTrigger(context)
         }
         if (scheduler.getPendingJob(JOB_SWEEP) == null && !GuardJobService.sweepRunning) {
@@ -58,7 +61,7 @@ object GuardScheduler {
             JOB_CONTENT,
             ComponentName(context, GuardJobService::class.java),
         )
-        Guardian.watched.forEach { item ->
+        Guardian.activeWatched(context).forEach { item ->
             builder.addTriggerContentUri(
                 JobInfo.TriggerContentUri(Guardian.uriFor(item), 0),
             )

@@ -3,6 +3,7 @@ package com.loongphy.installguard
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ContentResolver
@@ -31,10 +32,12 @@ class GuardService : Service() {
     companion object {
         const val ACTION_START = "com.loongphy.installguard.GUARD_START"
         const val ACTION_STOP = "com.loongphy.installguard.GUARD_STOP"
+        const val ACTION_RELOAD = "com.loongphy.installguard.GUARD_RELOAD"
         const val PREFS = "guard_prefs"
         const val PREF_ENABLED = "guard_enabled"
         const val PREF_FIXES = "guard_fixes"
         const val PREF_LAST_FIX_AT = "guard_last_fix_at"
+        const val PREF_SCAN_MODE = "scan_mode"
         const val SNAP_PREFIX = "snap_"
         private const val NOTIF_ID = 7001
         private const val CHANNEL = "guard"
@@ -49,13 +52,12 @@ class GuardService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val resolver: ContentResolver get() = contentResolver
-    private val watched = Guardian.watched
     private val observers = mutableListOf<ContentObserver>()
     private var fixesThisSession = 0
 
     private val sweep = object : Runnable {
         override fun run() {
-            checkAll()
+            checkAll("前台定时巡检")
             handler.postDelayed(this, SWEEP_MS)
         }
     }
@@ -76,17 +78,20 @@ class GuardService : Service() {
             buildNotif(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
         )
-        registerObservers()
+        reregisterObservers()
         handler.postDelayed(sweep, SWEEP_MS)
         running = true
         // 启动时立即全面检查：服务停摆期间被云端回滚的键当场修复。
-        checkAll()
+        checkAll("前台启动巡检")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_RELOAD, ACTION_START -> reregisterObservers()
         }
         return START_STICKY
     }
@@ -102,13 +107,25 @@ class GuardService : Service() {
 
     private fun buildNotif(): Notification {
         val total = getSharedPreferences(PREFS, MODE_PRIVATE).getInt(PREF_FIXES, 0)
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            NOTIF_ID,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_guard)
             .setContentTitle("安装守护运行中")
             .setContentText(
-                if (total == 0) "正在监视云端回滚"
-                else "已自动修复回滚：$total 次",
+                if (total == 0) "正在监视小米安装审查回滚 · 点击打开应用"
+                else "已自动修复回滚：$total 次 · 点击查看记录",
             )
+            .setContentIntent(contentIntent)
             .setOngoing(true)
             .build()
     }
@@ -118,11 +135,13 @@ class GuardService : Service() {
         nm.notify(NOTIF_ID, buildNotif())
     }
 
-    private fun registerObservers() {
-        watched.forEach { item ->
+    private fun reregisterObservers() {
+        observers.forEach { resolver.unregisterContentObserver(it) }
+        observers.clear()
+        Guardian.activeWatched(this).forEach { item ->
             val obs = object : ContentObserver(handler) {
                 override fun onChange(selfChange: Boolean) {
-                    checkItem(item)
+                    checkItem(item, "前台实时守护")
                 }
             }
             runCatching {
@@ -132,9 +151,9 @@ class GuardService : Service() {
         }
     }
 
-    private fun checkItem(item: WatchItem) {
+    private fun checkItem(item: WatchItem, source: String) {
         scope.launch {
-            if (Guardian.checkItem(this@GuardService, item)) {
+            if (Guardian.checkItem(this@GuardService, item, source)) {
                 fixesThisSession++
                 lastFixAt = System.currentTimeMillis()
                 updateNotif()
@@ -143,8 +162,8 @@ class GuardService : Service() {
     }
 
     /** 全面扫描：覆盖事件可能丢失的通知。 */
-    private fun checkAll() {
-        watched.forEach { checkItem(it) }
+    private fun checkAll(source: String) {
+        Guardian.activeWatched(this).forEach { checkItem(it, source) }
     }
 }
 

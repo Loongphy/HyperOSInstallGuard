@@ -12,10 +12,41 @@ enum class Ns(val cli: String) {
     GLOBAL("global"), SECURE("secure"), SYSTEM("system")
 }
 
-enum class WatchCategory {
-    INSTALL_REVIEW,
-    ADB_PRIVACY,
-    INTERNAL_STATE,
+/** 安装安全扫描引擎的四档递进策略（由下拉选择统一控制小米扫毒与 Google Play 保护机制）。 */
+enum class InstallScanMode(
+    val code: String,
+    val label: String,
+    val summary: String,
+    val requiresPlayProtect: Boolean,
+) {
+    MIUI_DEFAULT(
+        "miui_default",
+        "系统默认（小米扫描）",
+        "保持小米安全中心在安装时联网扫毒",
+        false,
+    ),
+    MIUI_DISABLED(
+        "miui_disabled",
+        "仅禁用小米扫描",
+        "跳过小米安装扫毒，不干预 Google Play 保护机制",
+        false,
+    ),
+    PLAY_PROTECT_BASIC(
+        "play_basic",
+        "Play 保护扫描",
+        "禁用小米扫毒，并静默开启且守护 Google Play 保护机制扫描",
+        true,
+    ),
+    PLAY_PROTECT_ENHANCED(
+        "play_enhanced",
+        "Play 保护 + 改进检测",
+        "禁用小米扫毒，同时开启 Play 保护扫描与改进有害应用检测",
+        true,
+    );
+
+    companion object {
+        fun fromCode(code: String?): InstallScanMode? = entries.firstOrNull { it.code == code }
+    }
 }
 
 /**
@@ -33,7 +64,6 @@ data class WatchItem(
     val okValues: Set<String> = setOf(expected),
     val onText: String = "",
     val offText: String = "",
-    val category: WatchCategory = WatchCategory.INSTALL_REVIEW,
 ) {
     fun isOk(current: String?) = (current?.trim() ?: "") in okValues ||
         (current == null && "null" in okValues)
@@ -50,31 +80,14 @@ data class ForbiddenEntry(val key: String, val value: String)
 
 object SecureSettings {
 
-    /** 开关类设置。开启 = 已按推荐配置（放行/关闭审查），关闭 = 系统默认。 */
+    /** 独立的小米安装审查与放行开关。开启 = 已按推荐配置（放行/关闭审查），关闭 = 系统默认。 */
     val items = listOf(
-        WatchItem(
-            Ns.GLOBAL, "package_verifier_enable", "跳过安装包验证",
-            "关闭安装前系统级 APK 安全验证",
-            "0", "1",
-            onText = "已关闭系统验证",
-            offText = "未防护 · 安装前会执行系统验证",
-            category = WatchCategory.INSTALL_REVIEW,
-        ),
-        WatchItem(
-            Ns.GLOBAL, "package_verifier_user_consent", "免除验证结果确认",
-            "不再弹出包验证完成后的二次确认框",
-            "-1", "1",
-            onText = "已设为不再询问",
-            offText = "未防护 · 验证后会弹出确认框",
-            category = WatchCategory.INSTALL_REVIEW,
-        ),
         WatchItem(
             Ns.SECURE, "installer_full_safe_version", "跳过完整安全审查",
             "关闭小米安装器完整安全审查流程",
             "0", "1",
             onText = "已关闭完整审查",
             offText = "未防护 · 启用完整审查（易被云端回滚）",
-            category = WatchCategory.INSTALL_REVIEW,
         ),
         WatchItem(
             Ns.SECURE, "com.miui.packageinstaller_setting_key_show_security_warning",
@@ -82,15 +95,6 @@ object SecureSettings {
             "0", "1",
             onText = "已屏蔽风险警告",
             offText = "未防护 · 安装时会显示安全警告",
-            category = WatchCategory.INSTALL_REVIEW,
-        ),
-        WatchItem(
-            Ns.SYSTEM, "virus_scan_install", "关闭安装病毒扫描",
-            "跳过安全中心在安装时的联网病毒查杀",
-            "0", "1",
-            onText = "已关闭安装查杀",
-            offText = "未防护 · 安装时会联网扫毒",
-            category = WatchCategory.INSTALL_REVIEW,
         ),
         WatchItem(
             Ns.SECURE, "install_non_market_apps", "允许未知来源安装",
@@ -98,15 +102,6 @@ object SecureSettings {
             "1", "0",
             onText = "已允许未知来源",
             offText = "未防护 · 仅允许应用商店安装",
-            category = WatchCategory.INSTALL_REVIEW,
-        ),
-        WatchItem(
-            Ns.GLOBAL, "verifier_verify_adb_installs", "ADB 安装免验证",
-            "通过 ADB 安装应用时跳过系统包验证",
-            "0", "1",
-            onText = "ADB 安装已跳过验证",
-            offText = "未防护 · ADB 安装仍会执行验证",
-            category = WatchCategory.ADB_PRIVACY,
         ),
         WatchItem(
             Ns.GLOBAL, "adb_install_need_confirm", "ADB 免确认静默安装",
@@ -114,25 +109,41 @@ object SecureSettings {
             "0", "1",
             onText = "ADB 已启用静默安装",
             offText = "未防护 · ADB 安装需屏幕手动确认",
-            category = WatchCategory.ADB_PRIVACY,
-        ),
-        WatchItem(
-            Ns.GLOBAL, "upload_apk_enable", "禁止上传 APK 信息",
-            "阻止安装时将应用信息上传至小米云端",
-            "0", "1",
-            onText = "已阻止隐私上传",
-            offText = "未防护 · 安装信息会上传至云端",
-            category = WatchCategory.ADB_PRIVACY,
-        ),
-        WatchItem(
-            Ns.SECURE, "package_verifier_state", "锁定验证器内部标志",
-            "保持系统包验证器状态位为正常值 0",
-            "0", "1",
-            onText = "正常（0）",
-            offText = "状态位非 0，建议恢复为 0",
-            category = WatchCategory.INTERNAL_STATE,
         ),
     )
+
+    /** 安装安全扫描策略所控制的设置项：小米扫毒开关 + Google Play Protect 三个键。 */
+    val virusScanInstallItem = WatchItem(
+        Ns.SYSTEM, "virus_scan_install", "小米安装病毒扫描",
+        "跳过安全中心在安装时的联网病毒查杀",
+        "0", "1",
+        onText = "已关闭小米查杀",
+        offText = "启用小米查杀",
+    )
+    val playVerifierEnableItem = WatchItem(
+        Ns.GLOBAL, "package_verifier_enable", "Play 保护包验证总开关",
+        "系统级应用包验证开关",
+        "1", "0",
+        onText = "已开启包验证",
+        offText = "已关闭包验证",
+    )
+    val playVerifierConsentItem = WatchItem(
+        Ns.GLOBAL, "package_verifier_user_consent", "Play 保护机制扫描",
+        "Google Play 保护机制定期与安装扫描",
+        "1", "-1",
+        onText = "已开启 Play 保护",
+        offText = "已关闭 Play 保护",
+    )
+    val playUploadApkItem = WatchItem(
+        Ns.GLOBAL, "upload_apk_enable", "Play 保护改进有害应用检测",
+        "向 Google 发送未知应用信息以改进检测",
+        "1", "0",
+        onText = "已开启改进检测",
+        offText = "已关闭改进检测",
+    )
+
+    val playProtectItems = listOf(playVerifierEnableItem, playVerifierConsentItem, playUploadApkItem)
+    val scanItems = listOf(virusScanInstallItem) + playProtectItems
 
     /** 黑名单设置键。 */
     val forbiddenKey = WatchItem(
@@ -146,6 +157,66 @@ object SecureSettings {
         okValues = setOf("[]", "", "null"),
     )
     val listItems = listOf(forbiddenKey, forbiddenOfflineKey)
+    val allReadableItems = items + listItems + scanItems
+
+    /** 探测设备是否安装并启用了 Google Play 商店与 GMS（Play 保护机制承载方）。 */
+    fun isPlayProtectAvailable(context: Context): Boolean {
+        val pm = context.packageManager
+        return isEnabledPackage(pm, "com.android.vending") &&
+            isEnabledPackage(pm, "com.google.android.gms")
+    }
+
+    private fun isEnabledPackage(pm: PackageManager, pkg: String): Boolean = runCatching {
+        pm.getApplicationInfo(pkg, 0).enabled
+    }.getOrDefault(false)
+
+    fun availableScanModes(playProtectAvailable: Boolean): List<InstallScanMode> =
+        if (playProtectAvailable) {
+            InstallScanMode.entries
+        } else {
+            InstallScanMode.entries.filter { !it.requiresPlayProtect }
+        }
+
+    fun detectScanMode(values: Map<String, String?>, playProtectAvailable: Boolean): InstallScanMode {
+        if (!virusScanInstallItem.isOk(values[virusScanInstallItem.key])) {
+            return InstallScanMode.MIUI_DEFAULT
+        }
+        if (playProtectAvailable &&
+            playVerifierEnableItem.isOk(values[playVerifierEnableItem.key]) &&
+            playVerifierConsentItem.isOk(values[playVerifierConsentItem.key])
+        ) {
+            return if (playUploadApkItem.isOk(values[playUploadApkItem.key])) {
+                InstallScanMode.PLAY_PROTECT_ENHANCED
+            } else {
+                InstallScanMode.PLAY_PROTECT_BASIC
+            }
+        }
+        return InstallScanMode.MIUI_DISABLED
+    }
+
+    fun isScanModeSatisfied(mode: InstallScanMode, values: Map<String, String?>): Boolean = when (mode) {
+        InstallScanMode.MIUI_DEFAULT -> values[virusScanInstallItem.key]?.trim() == "1"
+        InstallScanMode.MIUI_DISABLED -> virusScanInstallItem.isOk(values[virusScanInstallItem.key])
+        InstallScanMode.PLAY_PROTECT_BASIC ->
+            virusScanInstallItem.isOk(values[virusScanInstallItem.key]) &&
+                playVerifierEnableItem.isOk(values[playVerifierEnableItem.key]) &&
+                playVerifierConsentItem.isOk(values[playVerifierConsentItem.key])
+        InstallScanMode.PLAY_PROTECT_ENHANCED ->
+            virusScanInstallItem.isOk(values[virusScanInstallItem.key]) &&
+                playVerifierEnableItem.isOk(values[playVerifierEnableItem.key]) &&
+                playVerifierConsentItem.isOk(values[playVerifierConsentItem.key]) &&
+                playUploadApkItem.isOk(values[playUploadApkItem.key])
+    }
+
+    fun watchedItemsForScanMode(mode: InstallScanMode): List<WatchItem> = when (mode) {
+        InstallScanMode.MIUI_DEFAULT,
+        InstallScanMode.MIUI_DISABLED,
+        -> listOf(virusScanInstallItem)
+        InstallScanMode.PLAY_PROTECT_BASIC ->
+            listOf(virusScanInstallItem, playVerifierEnableItem, playVerifierConsentItem)
+        InstallScanMode.PLAY_PROTECT_ENHANCED ->
+            listOf(virusScanInstallItem, playVerifierEnableItem, playVerifierConsentItem, playUploadApkItem)
+    }
 
     fun read(resolver: ContentResolver, item: WatchItem): String? = runCatching {
         when (item.ns) {

@@ -100,6 +100,7 @@ import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
 import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.preference.ArrowPreference
+import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -110,6 +111,7 @@ import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 sealed interface AppRoute : NavKey {
     data object Main : AppRoute
     data object Blacklist : AppRoute
+    data object History : AppRoute
 }
 
 class MonitorState(private val activity: ComponentActivity) {
@@ -124,6 +126,9 @@ class MonitorState(private val activity: ComponentActivity) {
     var appListDenied by mutableStateOf(false)
     var guardActive by mutableStateOf(false)
     var guardFixes by mutableStateOf(0)
+    var playProtectAvailable by mutableStateOf(false)
+    var savedScanMode by mutableStateOf<InstallScanMode?>(null)
+    var historyEntries by mutableStateOf<List<GuardHistoryEntry>>(emptyList())
     private val resolver get() = activity.contentResolver
     private val observerHandler = Handler(Looper.getMainLooper())
     private val settingsObservers = mutableListOf<ContentObserver>()
@@ -133,7 +138,7 @@ class MonitorState(private val activity: ComponentActivity) {
     fun startObserving() {
         if (observingSettings) return
         observingSettings = true
-        Guardian.watched.forEach { item ->
+        SecureSettings.allReadableItems.forEach { item ->
             val observer = object : ContentObserver(observerHandler) {
                 override fun onChange(selfChange: Boolean) {
                     activity.lifecycleScope.launch(Dispatchers.IO) {
@@ -173,15 +178,20 @@ class MonitorState(private val activity: ComponentActivity) {
     }
 
     fun setGuard(on: Boolean) {
-        activity.getSharedPreferences(GuardService.PREFS, Context.MODE_PRIVATE)
-            .edit().putBoolean(GuardService.PREF_ENABLED, on).apply()
+        val prefs = activity.getSharedPreferences(GuardService.PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(GuardService.PREF_ENABLED, on).apply()
         if (on) {
-            val p = activity.getSharedPreferences(GuardService.PREFS, Context.MODE_PRIVATE)
-            (SecureSettings.items + SecureSettings.listItems).forEach { item ->
-                if (!p.contains(GuardService.SNAP_PREFIX + item.key)) {
-                    values[item.key]?.let { saveSnap(item, it) }
-                }
+            val effectiveMode = savedScanMode ?: SecureSettings.detectScanMode(values, playProtectAvailable)
+            if (!prefs.contains(GuardService.PREF_SCAN_MODE)) {
+                prefs.edit().putString(GuardService.PREF_SCAN_MODE, effectiveMode.code).apply()
+                savedScanMode = effectiveMode
             }
+            (SecureSettings.items + SecureSettings.listItems + SecureSettings.watchedItemsForScanMode(effectiveMode))
+                .forEach { item ->
+                    if (!prefs.contains(GuardService.SNAP_PREFIX + item.key)) {
+                        values[item.key]?.let { saveSnap(item, it) }
+                    }
+                }
             GuardScheduler.ensureScheduled(activity)
             activity.startForegroundService(
                 Intent(activity, GuardService::class.java)
@@ -198,8 +208,10 @@ class MonitorState(private val activity: ComponentActivity) {
     }
 
     suspend fun refresh() = withContext(Dispatchers.IO) {
+        playProtectAvailable = SecureSettings.isPlayProtectAvailable(activity)
+        savedScanMode = Guardian.savedScanMode(activity)
         refreshGuard()
-        (SecureSettings.items + SecureSettings.listItems).forEach {
+        SecureSettings.allReadableItems.forEach {
             values[it.key] = SecureSettings.read(resolver, it)
         }
         secureWritable = activity.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
@@ -211,7 +223,17 @@ class MonitorState(private val activity: ComponentActivity) {
         ShizukuHelper.refresh()
         guardFixes = activity.getSharedPreferences(GuardService.PREFS, Context.MODE_PRIVATE)
             .getInt(GuardService.PREF_FIXES, 0)
+        historyEntries = GuardHistory.load(activity)
         initialLoaded = true
+    }
+
+    suspend fun refreshHistory() = withContext(Dispatchers.IO) {
+        historyEntries = GuardHistory.load(activity)
+    }
+
+    suspend fun clearHistory() = withContext(Dispatchers.IO) {
+        GuardHistory.clear(activity)
+        historyEntries = emptyList()
     }
 
     /** 更新守护快照——守护服务以快照为准：先存快照再写值，避免竞态。 */
@@ -221,13 +243,106 @@ class MonitorState(private val activity: ComponentActivity) {
     }
 
     suspend fun write(item: WatchItem, value: String): Boolean = withContext(Dispatchers.IO) {
+        val before = SecureSettings.read(resolver, item)
         saveSnap(item, value)
         val ok = SecureSettings.write(resolver, item, value)
-        if (!ok) {
+        if (ok) {
+            GuardHistory.record(
+                context = activity,
+                action = GuardHistoryAction.MANUAL_CHANGE,
+                source = "应用内操作",
+                item = item,
+                oldValue = before,
+                newValue = value,
+            )
+            historyEntries = GuardHistory.load(activity)
+        } else {
             saveSnap(item, SecureSettings.read(resolver, item))
         }
         values[item.key] = SecureSettings.read(resolver, item)
         ok
+    }
+
+    suspend fun applyScanMode(
+        mode: InstallScanMode,
+        source: String = "应用内操作",
+        action: GuardHistoryAction = GuardHistoryAction.MANUAL_CHANGE,
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val targets = mutableListOf<Pair<WatchItem, String>>()
+        val clearSnaps = mutableListOf<WatchItem>()
+        when (mode) {
+            InstallScanMode.MIUI_DEFAULT -> {
+                targets.add(SecureSettings.virusScanInstallItem to "1")
+                clearSnaps.addAll(SecureSettings.playProtectItems)
+            }
+            InstallScanMode.MIUI_DISABLED -> {
+                targets.add(SecureSettings.virusScanInstallItem to "0")
+                clearSnaps.addAll(SecureSettings.playProtectItems)
+            }
+            InstallScanMode.PLAY_PROTECT_BASIC -> {
+                targets.add(SecureSettings.virusScanInstallItem to "0")
+                targets.add(SecureSettings.playVerifierEnableItem to "1")
+                targets.add(SecureSettings.playVerifierConsentItem to "1")
+                if (SecureSettings.read(resolver, SecureSettings.playUploadApkItem)?.trim() == "1") {
+                    targets.add(SecureSettings.playUploadApkItem to "0")
+                }
+                clearSnaps.add(SecureSettings.playUploadApkItem)
+            }
+            InstallScanMode.PLAY_PROTECT_ENHANCED -> {
+                targets.add(SecureSettings.virusScanInstallItem to "0")
+                targets.add(SecureSettings.playVerifierEnableItem to "1")
+                targets.add(SecureSettings.playVerifierConsentItem to "1")
+                targets.add(SecureSettings.playUploadApkItem to "1")
+            }
+        }
+
+        var ok = 0
+        var fail = 0
+        targets.forEach { (item, target) ->
+            val before = SecureSettings.read(resolver, item)
+            saveSnap(item, target)
+            if (SecureSettings.write(resolver, item, target)) {
+                ok++
+                if (before?.trim() != target.trim()) {
+                    GuardHistory.record(
+                        context = activity,
+                        action = action,
+                        source = source,
+                        item = item,
+                        oldValue = before,
+                        newValue = target,
+                    )
+                }
+            } else {
+                saveSnap(item, SecureSettings.read(resolver, item))
+                fail++
+            }
+            values[item.key] = SecureSettings.read(resolver, item)
+        }
+
+        if (fail == 0) {
+            val prefs = activity.getSharedPreferences(GuardService.PREFS, Context.MODE_PRIVATE)
+            prefs.edit().apply {
+                clearSnaps.forEach { remove(GuardService.SNAP_PREFIX + it.key) }
+                putString(GuardService.PREF_SCAN_MODE, mode.code)
+            }.apply()
+            savedScanMode = mode
+            clearSnaps.forEach { values[it.key] = SecureSettings.read(resolver, it) }
+            if (guardActive) {
+                GuardScheduler.ensureScheduled(activity)
+                runCatching {
+                    val reloadIntent = Intent(activity, GuardService::class.java)
+                        .setAction(GuardService.ACTION_RELOAD)
+                    if (GuardService.running) {
+                        activity.startService(reloadIntent)
+                    } else {
+                        activity.startForegroundService(reloadIntent)
+                    }
+                }
+            }
+        }
+        historyEntries = GuardHistory.load(activity)
+        ok to fail
     }
 
     suspend fun fixAll(): Pair<Int, Int> = withContext(Dispatchers.IO) {
@@ -235,12 +350,38 @@ class MonitorState(private val activity: ComponentActivity) {
         var fail = 0
         (SecureSettings.items + SecureSettings.listItems).forEach { item ->
             if (item.isOk(values[item.key])) return@forEach
+            val before = SecureSettings.read(resolver, item)
             saveSnap(item, item.expected)
-            if (SecureSettings.write(resolver, item, item.expected)) ok++ else {
+            if (SecureSettings.write(resolver, item, item.expected)) {
+                GuardHistory.record(
+                    context = activity,
+                    action = GuardHistoryAction.MANUAL_FIX,
+                    source = "一键修复",
+                    item = item,
+                    oldValue = before,
+                    newValue = item.expected,
+                )
+                ok++
+            } else {
                 saveSnap(item, SecureSettings.read(resolver, item))
                 fail++
             }
             values[item.key] = SecureSettings.read(resolver, item)
+        }
+        val targetMode = savedScanMode
+            ?.takeIf { it != InstallScanMode.MIUI_DEFAULT && (!it.requiresPlayProtect || playProtectAvailable) }
+            ?: if (playProtectAvailable) InstallScanMode.PLAY_PROTECT_ENHANCED else InstallScanMode.MIUI_DISABLED
+        if (savedScanMode == InstallScanMode.MIUI_DEFAULT || !SecureSettings.isScanModeSatisfied(targetMode, values)) {
+            val (scanOk, scanFail) = applyScanMode(
+                mode = targetMode,
+                source = "一键修复",
+                action = GuardHistoryAction.MANUAL_FIX,
+            )
+            ok += scanOk
+            fail += scanFail
+        }
+        if (ok > 0) {
+            historyEntries = GuardHistory.load(activity)
         }
         ok to fail
     }
@@ -289,6 +430,18 @@ class MonitorState(private val activity: ComponentActivity) {
             .putExtra("extra_package_uid", Process.myUid())
         runCatching { activity.startActivity(miui) }
             .onFailure { openAppInfo() }
+    }
+
+    /** 打开 Google Play 保护机制系统设置页，不可达时回退打开 Play 商店。 */
+    fun openPlayProtectSettings() {
+        val verifyApps = Intent("com.google.android.gms.settings.VERIFY_APPS_SETTINGS")
+        runCatching { activity.startActivity(verifyApps) }
+            .onFailure {
+                val playStore = activity.packageManager.getLaunchIntentForPackage("com.android.vending")
+                if (playStore != null) {
+                    runCatching { activity.startActivity(playStore) }
+                }
+            }
     }
 
     fun requestIgnoreBatteryOptimizations() {
@@ -363,10 +516,21 @@ private fun AppContent(state: MonitorState) {
                         navController.push(AppRoute.Blacklist)
                     }
                 },
+                onOpenHistory = {
+                    if (navController.backStack.lastOrNull() != AppRoute.History) {
+                        navController.push(AppRoute.History)
+                    }
+                },
             )
         }
         entry<AppRoute.Blacklist>(swipeDismiss = NavSwipeDirection.LeftToRight) {
             BlacklistPage(
+                state = state,
+                onBack = { navController.pop() },
+            )
+        }
+        entry<AppRoute.History>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            HistoryPage(
                 state = state,
                 onBack = { navController.pop() },
             )
@@ -410,14 +574,21 @@ private fun MiuixFrostedTopBar(
 private fun MainPage(
     state: MonitorState,
     onOpenBlacklist: () -> Unit,
+    onOpenHistory: () -> Unit,
 ) {
     val scrollBehavior = MiuixScrollBehavior(rememberTopAppBarState())
     val pullToRefreshState = rememberPullToRefreshState()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val shizuku by ShizukuHelper.status.collectAsState()
+    val historyRev by GuardHistory.revision.collectAsState()
     var refreshing by remember { mutableStateOf(false) }
     var showKeepAliveSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(historyRev) {
+        state.refreshHistory()
+        state.refreshGuard()
+    }
 
     val surfaceColor = MiuixTheme.colorScheme.surface
     val backdrop = rememberLayerBackdrop {
@@ -473,24 +644,22 @@ private fun MainPage(
         SecureSettings.parseForbidden(state.values[SecureSettings.forbiddenOfflineKey.key]).size
     val totalForbidden = forbiddenCount + offlineCount
 
+    val availableModes = SecureSettings.availableScanModes(state.playProtectAvailable)
+    val liveScanMode = SecureSettings.detectScanMode(state.values, state.playProtectAvailable)
+    val currentScanMode = state.savedScanMode?.takeIf { it in availableModes } ?: liveScanMode
+    val scanModeOk = currentScanMode != InstallScanMode.MIUI_DEFAULT &&
+        SecureSettings.isScanModeSatisfied(currentScanMode, state.values)
+    val playProtectOn = SecureSettings.playVerifierEnableItem.isOk(state.values[SecureSettings.playVerifierEnableItem.key]) &&
+        SecureSettings.playVerifierConsentItem.isOk(state.values[SecureSettings.playVerifierConsentItem.key])
+
     val allWatched = SecureSettings.items + SecureSettings.listItems
-    val totalCount = allWatched.size
+    val totalCount = allWatched.size + 1
     val protectedCount = if (state.initialLoaded) {
-        allWatched.count { it.isOk(state.values[it.key]) }
+        allWatched.count { it.isOk(state.values[it.key]) } + if (scanModeOk) 1 else 0
     } else {
         totalCount
     }
     val issueCount = (totalCount - protectedCount).coerceAtLeast(0)
-
-    val reviewItems = remember {
-        SecureSettings.items.filter { it.category == WatchCategory.INSTALL_REVIEW }
-    }
-    val adbPrivacyItems = remember {
-        SecureSettings.items.filter { it.category == WatchCategory.ADB_PRIVACY }
-    }
-    val internalStateItems = remember {
-        SecureSettings.items.filter { it.category == WatchCategory.INTERNAL_STATE }
-    }
 
     Scaffold(
         topBar = {
@@ -559,8 +728,10 @@ private fun MainPage(
                         batteryUnrestricted = state.batteryUnrestricted,
                         guardActive = state.guardActive,
                         guardFixes = state.guardFixes,
+                        historyEntries = state.historyEntries,
                         busy = state.busy,
                         onToggleGuard = { state.setGuard(it) },
+                        onOpenHistory = onOpenHistory,
                         onRequestShizuku = { ShizukuHelper.requestPermission() },
                         onRequestNotifications = { state.requestNotifications() },
                         onGrantSecure = {
@@ -575,10 +746,72 @@ private fun MainPage(
                     )
                 }
 
-                item { SmallTitle(text = "安装审查与未知来源") }
+                item { SmallTitle(text = "安装安全扫描策略") }
                 item {
                     Card(modifier = Modifier.padding(horizontal = 12.dp)) {
-                        reviewItems.forEach { item ->
+                        OverlayDropdownPreference(
+                            items = availableModes.map { it.label },
+                            selectedIndex = availableModes.indexOf(currentScanMode).coerceAtLeast(0),
+                            title = "安全扫描引擎",
+                            summary = when {
+                                !state.initialLoaded || scanModeOk -> currentScanMode.summary
+                                currentScanMode == InstallScanMode.MIUI_DEFAULT ->
+                                    "未防护 · 当前启用小米安装联网查杀，建议禁用或改用 Play 保护"
+                                else ->
+                                    "当前策略「${currentScanMode.label}」未完全生效，可切换或一键修复"
+                            },
+                            summaryColor = if (!state.initialLoaded || scanModeOk) {
+                                BasicComponentDefaults.summaryColor()
+                            } else {
+                                BasicComponentDefaults.summaryColor(color = MiuixTheme.colorScheme.error)
+                            },
+                            enabled = !state.busy,
+                            onSelectedIndexChange = { index ->
+                                val mode = availableModes.getOrNull(index) ?: return@OverlayDropdownPreference
+                                scope.launch {
+                                    state.busy = true
+                                    val (_, fail) = state.applyScanMode(mode)
+                                    state.busy = false
+                                    snack(
+                                        if (fail == 0) {
+                                            "已切换扫描策略：${mode.label}"
+                                        } else {
+                                            "部分设置写入失败，需要 Shizuku 授权"
+                                        },
+                                    )
+                                }
+                            },
+                        )
+
+                        if (state.playProtectAvailable) {
+                            ArrowPreference(
+                                title = "Google Play 保护机制页",
+                                summary = if (playProtectOn) {
+                                    "已探测到 Google Play 服务 · 当前扫描已开启，点击可前往查看"
+                                } else {
+                                    "已探测到 Google Play 服务 · 点击可前往系统页确认或扫描"
+                                },
+                                endActions = {
+                                    Text(
+                                        text = if (playProtectOn) "已开启" else "未开启",
+                                        style = MiuixTheme.textStyles.body2,
+                                        color = if (playProtectOn) {
+                                            MiuixTheme.colorScheme.primary
+                                        } else {
+                                            MiuixTheme.colorScheme.onSurfaceVariantActions
+                                        },
+                                    )
+                                },
+                                onClick = { state.openPlayProtectSettings() },
+                            )
+                        }
+                    }
+                }
+
+                item { SmallTitle(text = "小米安装审查与放行") }
+                item {
+                    Card(modifier = Modifier.padding(horizontal = 12.dp)) {
+                        SecureSettings.items.forEach { item ->
                             ProtectionSwitchRow(
                                 item = item,
                                 current = state.values[item.key],
@@ -590,22 +823,7 @@ private fun MainPage(
                     }
                 }
 
-                item { SmallTitle(text = "ADB 与云端隐私") }
-                item {
-                    Card(modifier = Modifier.padding(horizontal = 12.dp)) {
-                        adbPrivacyItems.forEach { item ->
-                            ProtectionSwitchRow(
-                                item = item,
-                                current = state.values[item.key],
-                                initialLoaded = state.initialLoaded,
-                                busy = state.busy,
-                                onToggle = { on -> writeItem(item, on) },
-                            )
-                        }
-                    }
-                }
-
-                item { SmallTitle(text = "名单与内部状态") }
+                item { SmallTitle(text = "安全审核黑名单") }
                 item {
                     Card(modifier = Modifier.padding(horizontal = 12.dp)) {
                         ArrowPreference(
@@ -633,15 +851,6 @@ private fun MainPage(
                             },
                             onClick = onOpenBlacklist,
                         )
-                        internalStateItems.forEach { item ->
-                            ProtectionSwitchRow(
-                                item = item,
-                                current = state.values[item.key],
-                                initialLoaded = state.initialLoaded,
-                                busy = state.busy,
-                                onToggle = { on -> writeItem(item, on) },
-                            )
-                        }
                     }
                 }
             }
@@ -764,8 +973,10 @@ private fun EnvironmentGuardCard(
     batteryUnrestricted: Boolean,
     guardActive: Boolean,
     guardFixes: Int,
+    historyEntries: List<GuardHistoryEntry>,
     busy: Boolean,
     onToggleGuard: (Boolean) -> Unit,
+    onOpenHistory: () -> Unit,
     onRequestShizuku: () -> Unit,
     onRequestNotifications: () -> Unit,
     onGrantSecure: () -> Unit,
@@ -773,6 +984,7 @@ private fun EnvironmentGuardCard(
 ) {
     val primary = MiuixTheme.colorScheme.primary
     val secondary = MiuixTheme.colorScheme.onSurfaceVariantActions
+    val latestHistory = historyEntries.firstOrNull()
 
     Card(modifier = Modifier.padding(horizontal = 12.dp)) {
         key(guardActive) {
@@ -788,6 +1000,23 @@ private fun EnvironmentGuardCard(
                 enabled = !busy,
             )
         }
+
+        ArrowPreference(
+            title = "守护修复记录",
+            summary = if (latestHistory != null) {
+                "最近：${GuardHistory.formatTimestamp(latestHistory.timestamp)} · 自动保留近 ${GuardHistory.MAX_AGE_DAYS} 天"
+            } else {
+                "查看自动回滚修复与操作时间 · 自动清理旧记录"
+            },
+            endActions = {
+                Text(
+                    text = if (historyEntries.isEmpty()) "暂无" else "${historyEntries.size} 条",
+                    style = MiuixTheme.textStyles.body2,
+                    color = if (historyEntries.isEmpty()) secondary else primary,
+                )
+            },
+            onClick = onOpenHistory,
+        )
 
         if (guardActive && !notificationsGranted) {
             ArrowPreference(
@@ -1457,5 +1686,265 @@ private fun HashBlock(
             color = MiuixTheme.colorScheme.onSurface,
             modifier = Modifier.padding(top = 3.dp),
         )
+    }
+}
+
+@Composable
+private fun HistoryPage(
+    state: MonitorState,
+    onBack: () -> Unit,
+) {
+    val scrollBehavior = MiuixScrollBehavior(rememberTopAppBarState())
+    val pullToRefreshState = rememberPullToRefreshState()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val historyRev by GuardHistory.revision.collectAsState()
+    var refreshing by remember { mutableStateOf(false) }
+    var showClearConfirm by remember { mutableStateOf(false) }
+
+    val surfaceColor = MiuixTheme.colorScheme.surface
+    val backdrop = rememberLayerBackdrop {
+        drawRect(surfaceColor)
+        drawContent()
+    }
+
+    LaunchedEffect(historyRev) {
+        state.refreshHistory()
+    }
+
+    fun doRefresh() {
+        refreshing = true
+        scope.launch {
+            state.refreshHistory()
+            refreshing = false
+        }
+    }
+
+    val entries = state.historyEntries
+    val autoFixCount = entries.count { it.action == GuardHistoryAction.AUTO_FIX }
+
+    Scaffold(
+        topBar = {
+            MiuixFrostedTopBar(
+                title = "守护修复记录",
+                scrollBehavior = scrollBehavior,
+                backdrop = backdrop,
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = MiuixIcons.Back,
+                            contentDescription = "返回",
+                            tint = MiuixTheme.colorScheme.onSurface,
+                        )
+                    }
+                },
+                actions = {
+                    if (entries.isNotEmpty()) {
+                        IconButton(onClick = { showClearConfirm = true }) {
+                            Icon(
+                                imageVector = MiuixIcons.Delete,
+                                contentDescription = "清空记录",
+                                tint = MiuixTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                },
+            )
+        },
+        snackbarHost = { SnackbarHost(state = snackbarHostState) },
+    ) { paddingValues ->
+        PullToRefresh(
+            isRefreshing = refreshing,
+            onRefresh = { doRefresh() },
+            pullToRefreshState = pullToRefreshState,
+            topAppBarScrollBehavior = scrollBehavior,
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .layerBackdrop(backdrop)
+                    .scrollEndHaptic()
+                    .overScrollVertical()
+                    .nestedScroll(scrollBehavior.nestedScrollConnection),
+                contentPadding = PaddingValues(
+                    top = paddingValues.calculateTopPadding() + 4.dp,
+                    bottom = paddingValues.calculateBottomPadding() + 24.dp,
+                ),
+            ) {
+                item {
+                    HistorySummaryCard(
+                        total = entries.size,
+                        autoFixCount = autoFixCount,
+                    )
+                }
+
+                if (entries.isEmpty()) {
+                    item { SmallTitle(text = "记录列表") }
+                    item {
+                        Card(modifier = Modifier.padding(horizontal = 12.dp)) {
+                            BasicComponent(
+                                title = "暂无历史记录",
+                                summary = "当后台守护自动恢复云端回滚，或在应用内调整防护设置时，会在此记录精确时间与变更详情",
+                            )
+                        }
+                    }
+                } else {
+                    item { SmallTitle(text = "最近记录 · ${entries.size} 条") }
+                    items(entries.size) { index ->
+                        HistoryEntryCard(entry = entries[index])
+                    }
+                }
+            }
+        }
+
+        OverlayDialog(
+            show = showClearConfirm,
+            title = "清空守护修复记录",
+            summary = "将清空全部 ${entries.size} 条本地记录，此操作不影响当前系统防护状态，是否继续？",
+            onDismissRequest = { showClearConfirm = false },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TextButton(
+                    text = "取消",
+                    onClick = { showClearConfirm = false },
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    text = "确认清空",
+                    onClick = {
+                        showClearConfirm = false
+                        scope.launch {
+                            state.clearHistory()
+                            snackbarHostState.showSnackbar("已清空历史记录")
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistorySummaryCard(
+    total: Int,
+    autoFixCount: Int,
+) {
+    val accentColor = MiuixTheme.colorScheme.primary
+    Card(
+        modifier = Modifier
+            .padding(horizontal = 12.dp)
+            .padding(top = 4.dp, bottom = 2.dp),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(accentColor.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = MiuixIcons.Info,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 14.dp, end = 8.dp),
+                ) {
+                    Text(
+                        text = if (total == 0) "暂无守护记录" else "共 $total 条记录",
+                        style = MiuixTheme.textStyles.title3,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "其中自动修复回滚 $autoFixCount 次",
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(top = 3.dp),
+                    )
+                }
+
+                StatusTag(
+                    text = "${GuardHistory.MAX_AGE_DAYS}天/${GuardHistory.MAX_ENTRIES}条",
+                    color = accentColor,
+                )
+            }
+
+            Text(
+                text = "自动清理机制：仅保留最近 ${GuardHistory.MAX_AGE_DAYS} 天内、最多 ${GuardHistory.MAX_ENTRIES} 条记录，超期或超量自动清理，无需担心体积膨胀",
+                style = MiuixTheme.textStyles.footnote1,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun HistoryEntryCard(entry: GuardHistoryEntry) {
+    val tagColor = when (entry.action) {
+        GuardHistoryAction.AUTO_FIX,
+        GuardHistoryAction.MANUAL_FIX,
+        -> MiuixTheme.colorScheme.primary
+        GuardHistoryAction.MANUAL_CHANGE -> MiuixTheme.colorScheme.onSurfaceVariantActions
+    }
+
+    Card(
+        modifier = Modifier
+            .padding(horizontal = 12.dp)
+            .padding(bottom = 10.dp),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = entry.itemTitle,
+                    style = MiuixTheme.textStyles.title4,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiuixTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                StatusTag(text = entry.action.label, color = tagColor)
+            }
+
+            Text(
+                text = "${GuardHistory.formatTimestamp(entry.timestamp)} · ${entry.source}",
+                style = MiuixTheme.textStyles.footnote1,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+
+            Text(
+                text = "${entry.oldSummary} → ${entry.newSummary}",
+                style = MiuixTheme.textStyles.body2,
+                color = MiuixTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+
+            Text(
+                text = entry.itemKey,
+                style = MiuixTheme.textStyles.footnote2.copy(fontFamily = FontFamily.Monospace),
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
     }
 }

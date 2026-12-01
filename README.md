@@ -4,9 +4,11 @@ HyperOS 安装审查防护工具：把小米安装器的一系列审查/上传/�
 
 ## 功能
 
-- **安装审查防护**：监视 10 个 `settings` 键（global/secure/system），涵盖包验证器、验证确认框、ADB 安装验证与确认、APK 信息上传、未知来源开关、完整安全审查、安全警告、安装病毒扫描等，全部保持防护值
+- **安装安全扫描策略**：自动探测本机 Google Play 服务（`com.android.vending` + `com.google.android.gms`），提供下拉四档递进策略——「系统默认（小米扫描）」、「仅禁用小米扫描」（不干预 Play 保护）、「Play 保护扫描」（禁用小米查杀并静默开启且守护 `package_verifier_enable` / `package_verifier_user_consent`）、「Play 保护 + 改进检测」（额外开启 `upload_apk_enable`），并附带 Play 保护机制页直达入口
+- **小米安装审查防护**：监视小米安装器相关的 4 个放行开关（`installer_full_safe_version`、`com.miui.packageinstaller_setting_key_show_security_warning`、`install_non_market_apps`、`adb_install_need_confirm`），涵盖完整安全审查、风险警告、未知来源开关与 ADB 安装确认，全部保持防护值
 - **安全审核黑名单**：`packageinstaller_forbidden_app_list` 及其离线缓存键保持为空；黑名单页可解析哈希条目对应的已安装应用（包名/签名/APK 文件 SHA-256），支持单条移除与一键清空
-- **后台守护**：`JobScheduler TriggerContentUri` 系统级监听设置键，应用进程被杀后也会由系统拉起 `JobService` 自动修复；前台服务内的 `ContentObserver` 负责存活时的低延迟修复，另有 15 分钟持久化巡检兜底；开机/应用更新后自动重新布防
+- **后台守护**：`JobScheduler TriggerContentUri` 系统级监听设置键，应用进程被杀后也会由系统拉起 `JobService` 自动修复；前台服务内的 `ContentObserver` 负责存活时的低延迟修复，另有 15 分钟持久化巡检兜底；开机/应用更新后自动重新布防，点击前台通知可直接打开应用
+- **守护修复记录**：记录每次自动回滚修复、一键修复与手动调整的精确时间、触发来源及变更详情；读写时自动清理超过 30 天或超出最新 200 条的旧记录，避免本地存储体积膨胀
 - **回滚识别**：守护以用户在应用内最近一次设定/修复后的值为快照；系统或云端改回默认值会被自动写回，而用户在应用内主动关闭某项会被视为明确选择，不会被守护强行重新打开
 - **写入路径**：优先 `WRITE_SECURE_SETTINGS` 直写，失败时经 Shizuku `settings put` 兜底（覆盖 system 命名空间等直写无权限的键）
 
